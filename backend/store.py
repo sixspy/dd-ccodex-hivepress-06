@@ -23,6 +23,7 @@ def open_db(path: Path | None = None) -> sqlite3.Connection:
     c = sqlite3.connect(str(p), check_same_thread=False)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys = ON")
+    c.execute("PRAGMA busy_timeout = 5000")
     return c
 
 

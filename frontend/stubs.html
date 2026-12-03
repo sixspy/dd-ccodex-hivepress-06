@@ -19,13 +19,22 @@
 
     <div class="grid two">
       <div class="card">
-        <h2>折光仪空桩</h2>
-        <p class="muted">未接通时禁止用本地缓存糖度顶替实测采样。</p>
-        <div id="optics" class="hero-note">…</div>
-        <label>接通</label>
-        <select id="optics_linked"><option value="1">接通</option><option value="0">断开</option></select>
-        <label>最近糖度</label><input id="last_brix" type="number" step="0.1" value="81" />
-        <div class="row"><button id="saveOptics">保存折光仪</button></div>
+        <h2>外置折光仪空桩</h2>
+        <p class="muted">外置折光仪空桩未通时禁止用本地缓存/回填糖度顶替实测；通码与正式折光写口同事务对齐。</p>
+        <div class="row" style="margin-top:0;align-items:center">
+          <span id="optics_badge" class="badge bad">未接通</span>
+          <span id="optics_state_text" class="muted">读取通码中…</span>
+        </div>
+        <div id="optics" class="hero-note off">…</div>
+        <label>接通通码</label>
+        <select id="optics_linked">
+          <option value="0">断开（外置折光仪空桩未通）</option>
+          <option value="1">接通（外置折光仪在线）</option>
+        </select>
+        <label>最近糖度（仅接通时可录）</label>
+        <input id="last_brix" type="number" step="0.1" placeholder="外置折光仪空桩未通，禁止回填" data-optics-brix="1" disabled />
+        <div id="optics_brix_hint" class="muted">外置折光仪空桩未通：糖度框已锁定，保存时上送空值，正式折光写口零新增。</div>
+        <div class="row"><button id="saveOptics">保存折光仪通码</button></div>
       </div>
       <div class="card">
         <h2>蜂箱湿度计空桩</h2>
@@ -65,15 +74,55 @@
     if (!HP.requireAuth()) throw 0;
     HP.mountNav("stubs");
 
+    // hivepress-06：通码假绿治理——断开即红色坏态、锁定并清空糖度框，
+    // 杜绝把缓存糖度 81 当成可回填的有效读数。
+    function renderOpticsGate() {
+      const linked = document.getElementById("optics_linked").value === "1";
+      const badge = document.getElementById("optics_badge");
+      const stateText = document.getElementById("optics_state_text");
+      const note = document.getElementById("optics");
+      const brixInput = document.getElementById("last_brix");
+      const hint = document.getElementById("optics_brix_hint");
+      brixInput.disabled = !linked;
+      if (linked) {
+        badge.textContent = "已接通 · 通码在线";
+        badge.className = "badge";
+        stateText.textContent = "外置折光仪已接通，糖度可进入采样写口";
+        note.className = "hero-note ok";
+        brixInput.placeholder = "录入/核对当前糖度";
+        hint.textContent = "已接通：糖度作为实测读数进入定级采样；切回断开立即锁定。";
+      } else {
+        badge.textContent = "未接通 · 空桩";
+        badge.className = "badge bad";
+        stateText.textContent = "外置折光仪空桩未通，禁止回填正式折光";
+        note.className = "hero-note off";
+        brixInput.value = "";
+        brixInput.placeholder = "外置折光仪空桩未通，禁止回填";
+        hint.textContent = "外置折光仪空桩未通：可保存断开通码；缓存/回填糖度不会写入正式折光（服务端同事务硬拒）。";
+      }
+    }
+
+    function renderOptics(optics) {
+      document.getElementById("optics").textContent =
+        `linked=${optics.linked} · brix=${optics.last_brix ?? "-"} · ${optics.updated_at || ""}`;
+      document.getElementById("optics_linked").value = optics.linked ? "1" : "0";
+      if (optics.linked && optics.last_brix != null) {
+        document.getElementById("last_brix").value = optics.last_brix;
+      } else {
+        document.getElementById("last_brix").value = "";
+      }
+      renderOpticsGate();
+    }
+
+    document.getElementById("optics_linked").addEventListener("change", renderOpticsGate);
+
     async function refresh() {
       const optics = await HP.api("/api/stubs/optics");
       const humid = await HP.api("/api/stubs/humid");
       const mx = await HP.api("/api/mutex");
-      document.getElementById("optics").textContent = `linked=${optics.linked} · brix=${optics.last_brix ?? "-"} · ${optics.updated_at || ""}`;
+      renderOptics(optics);
       document.getElementById("humid").textContent = `linked=${humid.linked} · rh=${humid.last_rh ?? "-"} · ${humid.updated_at || ""}`;
-      document.getElementById("optics_linked").value = optics.linked ? "1" : "0";
       document.getElementById("humid_linked").value = humid.linked ? "1" : "0";
-      if (optics.last_brix != null) document.getElementById("last_brix").value = optics.last_brix;
       if (humid.last_rh != null) document.getElementById("last_rh").value = humid.last_rh;
       document.getElementById("holders").innerHTML = (mx.holders || [])
         .map(
@@ -90,15 +139,17 @@
     }
 
     document.getElementById("saveOptics").onclick = async () => {
+      const linked = document.getElementById("optics_linked").value === "1";
+      const brixRaw = document.getElementById("last_brix").value.trim();
       try {
         await HP.api("/api/stubs/optics", {
           method: "PATCH",
           body: {
-            linked: document.getElementById("optics_linked").value === "1",
-            last_brix: Number(document.getElementById("last_brix").value),
+            linked,
+            last_brix: linked && brixRaw !== "" ? Number(brixRaw) : null,
           },
         });
-        HP.toast("折光仪已更新");
+        HP.toast(linked ? "外置折光仪通码已接通" : "已保存断开通码：外置折光仪空桩未通，糖度禁写");
         refresh();
       } catch (e) {
         HP.toast(e.message, true);

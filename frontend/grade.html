@@ -20,10 +20,11 @@
     <div class="grid two">
       <div class="card">
         <h2>采样</h2>
-        <p class="muted">仅已封存桶批可采样。留空水分/糖度时走折光仪空桩；未接通禁止缓存顶替。</p>
+        <p class="muted">仅已封存桶批可采样。糖度以接通的外置折光仪为准；空桩未通时禁止缓存/回填顶替。</p>
+        <div id="optics_gate" class="hero-note">读取外置折光仪空桩通码…</div>
         <label>桶批</label><select id="fill_id"></select>
         <label>水分%（可空）</label><input id="moisture_pct" type="number" step="0.1" />
-        <label>糖度（可空）</label><input id="brix" type="number" step="0.1" />
+        <label>糖度（可空，接通后可录/可留空取空桩读数）</label><input id="brix" type="number" step="0.1" />
         <div class="row"><button id="sample">写入采样</button></div>
       </div>
       <div class="card">
@@ -56,8 +57,32 @@
     if (!HP.requireAuth()) throw 0;
     HP.mountNav("grade");
 
+    // hivepress-06：定级页通码闸门。服务端写口同事务硬拒是最终闸，
+    // 前端在空桩未通时同步锁定糖度框与采样按钮，不呈现可回填假绿。
+    function renderSampleGate(optics) {
+      const gate = document.getElementById("optics_gate");
+      const linked = !!(optics && optics.linked);
+      const brixInput = document.getElementById("brix");
+      const moistureInput = document.getElementById("moisture_pct");
+      const btn = document.getElementById("sample");
+      gate.className = "hero-note" + (linked ? " ok" : " off");
+      if (linked) {
+        gate.innerHTML = `外置折光仪已接通（最近糖度 ${optics.last_brix ?? "-"}）：采样写口开放，糖度可录或留空取读数。`;
+        brixInput.disabled = false;
+        moistureInput.disabled = false;
+        btn.disabled = false;
+      } else {
+        gate.innerHTML = `<strong>外置折光仪空桩未通</strong>：禁止回填/缓存糖度，采样写口已锁（服务端同事务拒写、正式折光零新增行）。请先到「空桩与互斥」页接通。`;
+        brixInput.disabled = true;
+        moistureInput.disabled = true;
+        btn.disabled = true;
+      }
+    }
+
     async function refresh() {
       const fills = await HP.api("/api/fills");
+      const optics = await HP.api("/api/stubs/optics");
+      renderSampleGate(optics);
       const sealed = fills.filter((f) => f.sealed);
       const label = (f) => `${f.fill_code} · ${f.drum_code}`;
       HP.fillSelect(document.getElementById("fill_id"), sealed, "id", label);

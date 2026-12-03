@@ -106,3 +106,12 @@ th { color: var(--muted); font-weight: 650; }
   padding: 8px 12px; background: #fff7ea; border-radius: 0 10px 10px 0;
   margin: 8px 0 14px;
 }
+.hero-note.off {
+  border-left-color: var(--warn);
+  background: #fbe9e5;
+  color: #7c2a20;
+}
+.hero-note.ok {
+  border-left-color: var(--leaf);
+  background: #eef5e8;
+}

@@ -1,4 +1,11 @@
-"""采样与定级出证。"""
+"""采样与定级出证。
+
+hivepress-06 能力主链：折光仪空桩未通禁写正式折光。
+本枪钉死【甲写法】（不混用乙路影子折光匣，写口不开第三路）：
+capture_sample 先抢外置折光仪折光令牌 optics:refractometer，再在临界区内
+重读 stub_refractometer 通码；接通校验与 nectar_samples 正式折光写入处于
+同一写事务单元，未通即拒（PolicyError→400），正式读数区零新增行。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -6,6 +13,11 @@ from datetime import datetime, timezone
 from backend import optics_stub, store
 from backend.mutex import acquire, release, require_holder
 from backend.policy import PolicyError, assert_fill_sealed, grade_from_metrics
+
+# 进程级写口串行闸复用 optics_stub.MOUTH_LOCK：通码 PATCH 与采样写口同一把闸，
+# 保证本进程内「重读通码 → 正式折光写入」临界区不被通码切换交错
+# （单进程共享一条 sqlite 连接；DB 令牌 optics:refractometer 另负责持久痕迹
+# 与跨连接争用，mutex 表 check-then-upsert 在多线程下的交错由该闸消除）。
 
 
 def list_samples(conn, fill_id: int | None = None) -> list[dict]:
@@ -31,42 +43,93 @@ def capture_sample(
         raise LookupError("桶批不存在")
     if not fill["sealed"]:
         raise PolicyError("未封存桶批禁止采样定级")
+    # 进程级串行闸（与空桩通码 PATCH 共用）：与 DB 折光令牌共同保证
+    # 并发双请求、通码切换与采样写口不交错。
+    with optics_stub.MOUTH_LOCK:
+        return _capture_sample_locked(
+            conn,
+            fill_id=fill_id,
+            moisture_pct=moisture_pct,
+            brix=brix,
+            actor=actor,
+        )
 
-    source = "人工"
-    if moisture_pct is None or brix is None:
-        if not optics_stub.is_linked(conn):
-            raise PolicyError("折光仪空桩未接通，禁止用本地缓存顶替实测")
-        state = optics_stub.get_state(conn)
-        if state.get("last_brix") is None:
-            raise PolicyError("折光仪空桩无有效读数")
-        # 空桩只给糖度；湿度由人工补，或用 brix 反推示意水分上限
-        brix = float(state["last_brix"]) if brix is None else float(brix)
-        if moisture_pct is None:
-            moisture_pct = max(16.0, 95.0 - brix)
-        source = "折光仪"
 
-    prev = store.fetchone(
-        conn,
-        "SELECT COALESCE(MAX(seq),0) AS m FROM nectar_samples WHERE fill_id=?",
-        (fill_id,),
-    )
-    seq = int(prev["m"]) + 1 if prev else 1
-    now = datetime.now(timezone.utc).isoformat()
-    cur = conn.execute(
-        """INSERT INTO nectar_samples(fill_id, seq, moisture_pct, brix, source, captured_at)
-           VALUES (?,?,?,?,?,?)""",
-        (fill_id, seq, moisture_pct, brix, source, now),
-    )
-    sid = cur.lastrowid
-    store.write_journal(
-        conn,
-        actor,
-        "sample.capture",
-        f"sample:{sid}",
-        {"moisture": moisture_pct, "brix": brix, "source": source},
-    )
-    conn.commit()
-    return store.fetchone(conn, "SELECT * FROM nectar_samples WHERE id=?", (sid,))
+def _capture_sample_locked(
+    conn,
+    *,
+    fill_id: int,
+    moisture_pct: float | None,
+    brix: float | None,
+    actor: str,
+) -> dict:
+    # 甲写法：折光写口令牌串行化「通码校验 → 取数 → 正式折光插入」，
+    # 异演员争用的败方在 acquire 处即收 409 并记 mutex_traces(lost)。
+    acquire(conn, optics_stub.OPTICS_LOCK, actor)
+    try:
+        require_holder(conn, optics_stub.OPTICS_LOCK, actor)
+        # 临界区内重读权威通码；校验与下面的正式折光写入之间不得有提交，
+        # 禁止用请求体显式 brix（桥页缓存回填）绕过接通事实。
+        state = optics_stub.read_state(conn)
+        if not optics_stub.is_connected_state(state):
+            # 拒绝事件进审计账；nectar_samples 正式读数区不插任何行。
+            store.write_journal(
+                conn,
+                actor,
+                "optics.refuse",
+                optics_stub.OPTICS_LOCK,
+                {
+                    "fill_id": fill_id,
+                    "reason": "stub_unlinked",
+                    "brix_attempt": brix,
+                    "moisture_attempt": moisture_pct,
+                },
+            )
+            conn.commit()
+            raise PolicyError(optics_stub.UNLINKED_WRITE_MESSAGE)
+
+        source = "人工"
+        if moisture_pct is None or brix is None:
+            # 通码已在同一临界单元内确认接通；空桩只给糖度，湿度由人工补或反推示意。
+            if state.get("last_brix") is None:
+                raise PolicyError("外置折光仪已接通但无有效糖度读数")
+            brix = float(state["last_brix"]) if brix is None else float(brix)
+            if moisture_pct is None:
+                moisture_pct = max(16.0, 95.0 - brix)
+            source = "折光仪"
+        else:
+            brix = float(brix)
+            moisture_pct = float(moisture_pct)
+
+        prev = store.fetchone(
+            conn,
+            "SELECT COALESCE(MAX(seq),0) AS m FROM nectar_samples WHERE fill_id=?",
+            (fill_id,),
+        )
+        seq = int(prev["m"]) + 1 if prev else 1
+        now = datetime.now(timezone.utc).isoformat()
+        cur = conn.execute(
+            """INSERT INTO nectar_samples(fill_id, seq, moisture_pct, brix, source, captured_at)
+               VALUES (?,?,?,?,?,?)""",
+            (fill_id, seq, moisture_pct, brix, source, now),
+        )
+        sid = cur.lastrowid
+        store.write_journal(
+            conn,
+            actor,
+            "sample.capture",
+            f"sample:{sid}",
+            {
+                "moisture": moisture_pct,
+                "brix": brix,
+                "source": source,
+                "optics_token": optics_stub.OPTICS_LOCK,
+            },
+        )
+        conn.commit()
+        return store.fetchone(conn, "SELECT * FROM nectar_samples WHERE id=?", (sid,))
+    finally:
+        release(conn, optics_stub.OPTICS_LOCK, actor)
 
 
 def list_tickets(conn) -> list[dict]:
@@ -116,12 +179,13 @@ def issue_ticket(
         moisture = float(latest["moisture_pct"])
         brix = float(latest["brix"])
     elif as_shadow:
-        # 影子证允许在封存前凭折光仪空桩读数开票，封存后升正
-        if not optics_stub.is_linked(conn):
-            raise PolicyError("折光仪空桩未接通，禁止开影子定级证")
-        state = optics_stub.get_state(conn)
+        # 影子证允许在封存前凭折光仪空桩读数开票，封存后升正；
+        # hivepress-06 口径同样要求空桩通码为真，未通不得凭缓存糖度开票。
+        state = optics_stub.read_state(conn)
+        if not optics_stub.is_connected_state(state):
+            raise PolicyError(optics_stub.UNLINKED_WRITE_MESSAGE)
         if state.get("last_brix") is None:
-            raise PolicyError("折光仪空桩无有效读数")
+            raise PolicyError("外置折光仪空桩已接通但无有效糖度读数")
         brix = float(state["last_brix"])
         moisture = max(16.0, 95.0 - brix)
     else:
